@@ -1,0 +1,97 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Preserve the original game's existing collection.
+    match /rooms/{room} { allow read, write: if true; }
+
+    function signedIn() { return request.auth != null; }
+    function roomData(code) { return get(/databases/$(database)/documents/hostedRooms/$(code)).data; }
+    function member(code) { return signedIn() && request.auth.uid in roomData(code).players; }
+    function owner(code) { return signedIn() && roomData(code).hostUid == request.auth.uid; }
+    function validName(name) { return name is string && name.size() > 0 && name.size() <= 40; }
+    function answersVisible(code) {
+      let room = roomData(code);
+      return room.phase == 'result' || (
+        (!('showAnswers' in room) || room.showAnswers == true)
+        && room.phase in ['showcase','reveal','viva','vote']);
+    }
+    function validRoom(data) {
+      return data.keys().hasAll(['hostUid','roomName','maxPlayers','players','createdAt','round','seed','impIndex','roundPlayers','phase','vivaEnabled','viva'])
+        && data.keys().hasOnly(['hostUid','roomName','maxPlayers','players','createdAt','round','seed','impIndex','roundPlayers','phase','vivaEnabled','viva','showAnswersEnabled','showAnswers','revealStartedAt'])
+        && data.hostUid is string && data.players is map
+        && data.roomName is string && data.roomName.size() > 0 && data.roomName.size() <= 60
+        && data.maxPlayers is int && data.maxPlayers >= 3 && data.maxPlayers <= 20
+        && data.players.size() >= 1 && data.players.size() <= data.maxPlayers
+        && data.hostUid in data.players && data.createdAt is timestamp
+        && data.round is int && data.round >= 0
+        && data.seed is string && data.seed.size() == 10
+        && data.impIndex is int && data.roundPlayers is list
+        && data.roundPlayers.hasOnly(data.players.keys())
+        && data.roundPlayers.toSet().size() == data.roundPlayers.size()
+        && data.phase in ['lobby','answering','showcase','reveal','viva','vote','result']
+        && data.vivaEnabled is bool && data.viva is bool
+        && (!('showAnswersEnabled' in data) || data.showAnswersEnabled is bool)
+        && (!('showAnswers' in data) || data.showAnswers is bool)
+        && (!('revealStartedAt' in data) || data.revealStartedAt == null || data.revealStartedAt is timestamp)
+        && (data.phase == 'lobby' || (data.round > 0 && data.roundPlayers.size() >= 3
+          && data.roundPlayers.hasAll(data.players.keys())
+          && data.impIndex >= 0 && data.impIndex < data.roundPlayers.size()));
+    }
+    match /hostedRooms/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn() && code.matches('^[A-Z0-9]{6}$')
+        && validRoom(request.resource.data)
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.players.keys().hasOnly([request.auth.uid])
+        && validName(request.resource.data.players[request.auth.uid])
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.round == 0 && request.resource.data.phase == 'lobby'
+        && request.resource.data.impIndex == -1 && request.resource.data.roundPlayers.size() == 0
+        && request.resource.data.vivaEnabled == true && request.resource.data.viva == false;
+      allow update: if signedIn() && validRoom(request.resource.data) && (
+        (resource.data.hostUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['round','seed','impIndex','roundPlayers','phase','vivaEnabled','viva','showAnswersEnabled','showAnswers','revealStartedAt']))
+        || (resource.data.phase == 'lobby' && !(request.auth.uid in resource.data.players)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['players'])
+          && request.resource.data.players.diff(resource.data.players).affectedKeys().hasOnly([request.auth.uid])
+          && request.resource.data.players.size() == resource.data.players.size() + 1
+          && validName(request.resource.data.players[request.auth.uid])
+          && !resource.data.players.values().hasAny([request.resource.data.players[request.auth.uid]]))
+      );
+      allow delete: if signedIn() && resource.data.hostUid == request.auth.uid;
+      match /answers/{player} {
+        function permittedAnswer() {
+          let room = roomData(code);
+          return signedIn() && request.auth.uid == player
+            && room.roundPlayers.hasAny([player]) && room.phase == 'answering'
+            && request.resource.data.keys().hasAll(['round','text'])
+            && request.resource.data.keys().hasOnly(['round','text'])
+            && request.resource.data.round == room.round
+            && request.resource.data.text is string
+            && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 160;
+        }
+        allow get: if member(code) && (request.auth.uid == player || answersVisible(code));
+        allow list: if member(code) && answersVisible(code);
+        allow create: if permittedAnswer();
+        allow update: if permittedAnswer() && resource.data.round < roomData(code).round;
+        allow delete: if owner(code);
+      }
+      match /ready/{player} {
+        function permittedReady() {
+          let room = roomData(code);
+          return signedIn() && request.auth.uid == player
+            && room.phase == 'answering' && room.roundPlayers.hasAny([player])
+            && request.resource.data.keys().hasOnly(['round','submittedAt'])
+            && request.resource.data.round == room.round
+            && (!('submittedAt' in request.resource.data) || request.resource.data.submittedAt == request.time)
+            && getAfter(/databases/$(database)/documents/hostedRooms/$(code)/answers/$(player)).data.round == room.round;
+        }
+        allow read: if member(code);
+        allow create: if permittedReady();
+        allow update: if permittedReady() && resource.data.round < roomData(code).round;
+        allow delete: if owner(code);
+      }
+    }
+  }
+}

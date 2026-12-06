@@ -49,3 +49,10 @@ __pycache__/
 # Ignore system files
 .DS_Store
 Thumbs.db
+
+# Generated web bundle and local tooling
+/dist/
+/.firebase/
+/node_modules/
+/.env
+/.env.*
